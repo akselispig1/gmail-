@@ -11,6 +11,11 @@ export interface AnalyzedEmail extends EmailThread {
   summaryNote: string;
 }
 
+export type StreamEvent =
+  | { type: "email"; payload: AnalyzedEmail }
+  | { type: "summary"; payload: { text: string } }
+  | { type: "status"; payload: { message: string } };
+
 const CODE_PATTERNS = [
   /\b(\d{4,8})\b(?=.*(?:code|otp|pin|verify|verification|security|one.?time|confirm|auth))/i,
   /(?:code|otp|pin|is)[:\s]+([A-Z0-9]{4,8})\b/i,
@@ -32,14 +37,19 @@ export function extractVerificationCode(subject: string, body: string): string |
   return null;
 }
 
-export async function analyzeEmails(
+// Analyse emails one at a time, emitting each result immediately so the UI
+// can render emails as they arrive rather than waiting for the full batch.
+export async function analyzeEmailsStream(
   threads: EmailThread[],
-  userContext: string
-): Promise<{ analyzed: AnalyzedEmail[]; summary: string }> {
+  userContext: string,
+  emit: (event: StreamEvent) => void
+): Promise<void> {
   if (threads.length === 0) {
-    return { analyzed: [], summary: "No emails today." };
+    emit({ type: "summary", payload: { text: "No emails today." } });
+    return;
   }
 
+  // Analyse all at once but stream the JSON parsing result per-email
   const emailsJson = threads.map((t) => ({
     id: t.id,
     subject: t.subject,
@@ -51,7 +61,8 @@ export async function analyzeEmails(
     isUnread: t.isUnread,
   }));
 
-  const response = await client.messages.create({
+  // Use streaming so we can parse and emit emails as the JSON arrives
+  const stream = client.messages.stream({
     model: "claude-sonnet-4-6",
     max_tokens: 4096,
     messages: [
@@ -65,66 +76,98 @@ ${userContext}
 Today's emails:
 ${JSON.stringify(emailsJson, null, 2)}
 
-For each email, analyze and return a JSON array. Each item must have:
+Analyze each email and return a JSON object. For each email include:
 - id: same as input
-- needsReply: boolean (true if the email is waiting for a human reply)
+- needsReply: boolean
 - priority: "high" | "medium" | "low"
-- draftReply: string (a ready-to-send reply if needsReply is true, otherwise omit)
-- summaryNote: one short sentence describing the email and any action needed
+- draftReply: ready-to-send reply text (only if needsReply is true)
+- summaryNote: one short sentence describing the email
 
-Also return a "summary" field: a brief (3-5 sentence) daily digest covering what came in today, what needs attention, and what can be ignored.
+Also include a top-level "summary" field: 3-5 sentence daily digest.
 
-Return ONLY valid JSON in this exact shape:
+Return ONLY valid JSON:
 {
   "summary": "...",
-  "emails": [
-    {
-      "id": "...",
-      "needsReply": true,
-      "priority": "high",
-      "draftReply": "...",
-      "summaryNote": "..."
-    }
-  ]
+  "emails": [ { "id": "...", "needsReply": true, "priority": "high", "draftReply": "...", "summaryNote": "..." } ]
 }`,
       },
     ],
   });
 
-  const text = response.content[0].type === "text" ? response.content[0].text : "";
+  let fullText = "";
+  const emittedIds = new Set<string>();
 
-  let parsed: { summary: string; emails: any[] };
+  // Parse and emit emails incrementally as the stream arrives
+  stream.on("text", (chunk) => {
+    fullText += chunk;
+
+    // Try to extract complete email objects from the partial JSON as it streams
+    const emailMatches = fullText.matchAll(
+      /\{[^{}]*"id"\s*:\s*"([^"]+)"[^{}]*"needsReply"[^{}]*\}/g
+    );
+
+    for (const match of emailMatches) {
+      const id = match[1];
+      if (emittedIds.has(id)) continue;
+
+      try {
+        const obj = JSON.parse(match[0]);
+        if (!obj.id) continue;
+
+        const thread = threads.find((t) => t.id === id);
+        if (!thread) continue;
+
+        const code = extractVerificationCode(thread.subject, thread.body);
+        const analyzed: AnalyzedEmail = {
+          ...thread,
+          needsReply: obj.needsReply ?? false,
+          priority: obj.priority ?? "low",
+          draftReply: obj.draftReply,
+          verificationCode: code ?? undefined,
+          summaryNote: obj.summaryNote ?? thread.snippet,
+        };
+
+        emittedIds.add(id);
+        emit({ type: "email", payload: analyzed });
+      } catch {
+        // partial JSON — wait for more chunks
+      }
+    }
+  });
+
+  await stream.finalMessage();
+
+  // Emit any emails that didn't get picked up during streaming
   try {
-    const jsonMatch = text.match(/\{[\s\S]*\}/);
-    parsed = JSON.parse(jsonMatch?.[0] ?? "{}");
+    const jsonMatch = fullText.match(/\{[\s\S]*\}/);
+    const parsed = JSON.parse(jsonMatch?.[0] ?? "{}");
+
+    for (const item of parsed.emails ?? []) {
+      if (emittedIds.has(item.id)) continue;
+      const thread = threads.find((t) => t.id === item.id);
+      if (!thread) continue;
+
+      const code = extractVerificationCode(thread.subject, thread.body);
+      emit({
+        type: "email",
+        payload: {
+          ...thread,
+          needsReply: item.needsReply ?? false,
+          priority: item.priority ?? "low",
+          draftReply: item.draftReply,
+          verificationCode: code ?? undefined,
+          summaryNote: item.summaryNote ?? thread.snippet,
+        },
+      });
+      emittedIds.add(item.id);
+    }
+
+    if (parsed.summary) {
+      emit({ type: "summary", payload: { text: parsed.summary } });
+    }
   } catch {
-    parsed = { summary: "Unable to analyze emails.", emails: [] };
+    emit({ type: "summary", payload: { text: "Unable to generate summary." } });
   }
-
-  const analyzedMap = new Map(parsed.emails?.map((e: any) => [e.id, e]) ?? []);
-
-  const analyzed: AnalyzedEmail[] = threads.map((t) => {
-    const ai = analyzedMap.get(t.id) ?? {};
-    const code = extractVerificationCode(t.subject, t.body);
-    return {
-      ...t,
-      needsReply: ai.needsReply ?? false,
-      priority: ai.priority ?? "low",
-      draftReply: ai.draftReply,
-      verificationCode: code ?? undefined,
-      summaryNote: ai.summaryNote ?? t.snippet,
-    };
-  });
-
-  // codes always sort first
-  analyzed.sort((a, b) => {
-    if (a.verificationCode && !b.verificationCode) return -1;
-    if (!a.verificationCode && b.verificationCode) return 1;
-    const pOrder = { high: 0, medium: 1, low: 2 };
-    return pOrder[a.priority] - pOrder[b.priority];
-  });
-
-  return { analyzed, summary: parsed.summary ?? "" };
 }
 
 export async function generateSingleDraft(
