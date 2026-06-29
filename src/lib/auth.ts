@@ -1,5 +1,6 @@
 import type { NextAuthOptions } from "next-auth";
 import GoogleProvider from "next-auth/providers/google";
+import { saveTokens } from "./tokenStore";
 
 export const authOptions: NextAuthOptions = {
   providers: [
@@ -28,6 +29,14 @@ export const authOptions: NextAuthOptions = {
         token.accessToken = account.access_token;
         token.refreshToken = account.refresh_token;
         token.expiresAt = account.expires_at;
+        // Persist tokens so the background worker can run without a browser session
+        if (account.access_token && account.refresh_token) {
+          saveTokens({
+            accessToken: account.access_token,
+            refreshToken: account.refresh_token,
+            expiresAt: account.expires_at ?? 0,
+          });
+        }
       }
       return token;
     },

@@ -1,14 +1,12 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { RefreshCw, CheckCircle2, LogOut, Inbox, FileText } from "lucide-react";
+import { RefreshCw, CheckCircle2, LogOut, Inbox } from "lucide-react";
 import { signOut } from "next-auth/react";
 import type { AnalyzedEmail } from "@/lib/claude";
 import { CodeBanner } from "@/components/CodeBanner";
 import { SummaryCard } from "@/components/SummaryCard";
 import { EmailCard } from "@/components/EmailCard";
-
-type DraftState = "idle" | "asking" | "saving" | "done";
 
 export default function InboxPage() {
   const [emails, setEmails] = useState<AnalyzedEmail[]>([]);
@@ -16,7 +14,6 @@ export default function InboxPage() {
   const [statusMsg, setStatusMsg] = useState("Fetching emails…");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [draftState, setDraftState] = useState<DraftState>("idle");
   const [draftResult, setDraftResult] = useState<{ saved: number; failed: number } | null>(null);
   const emailsRef = useRef<AnalyzedEmail[]>([]);
   const readerRef = useRef<ReadableStreamDefaultReader | null>(null);
@@ -30,8 +27,21 @@ export default function InboxPage() {
     });
   }
 
+  async function saveAllDrafts(emailList: AnalyzedEmail[]) {
+    try {
+      const res = await fetch("/api/draft-all", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ emails: emailList }),
+      });
+      const data = await res.json();
+      setDraftResult(data);
+    } catch {
+      // silent — drafts will be saved next time
+    }
+  }
+
   async function load() {
-    // Cancel any existing stream
     readerRef.current?.cancel();
     setEmails([]);
     emailsRef.current = [];
@@ -39,7 +49,6 @@ export default function InboxPage() {
     setStatusMsg("Fetching emails…");
     setLoading(true);
     setError("");
-    setDraftState("idle");
     setDraftResult(null);
 
     try {
@@ -76,15 +85,15 @@ export default function InboxPage() {
               setSummary(payload.text);
             } else if (eventLine === "done") {
               setLoading(false);
-              // Ask permission to save drafts if any exist
+              // Auto-save drafts silently
               const draftable = emailsRef.current.filter((e) => e.needsReply && e.draftReply);
               if (draftable.length > 0) {
-                setDraftState("asking");
+                await saveAllDrafts(emailsRef.current);
               }
             } else if (eventLine === "error") {
               throw new Error(payload.message);
             }
-          } catch (parseErr) {
+          } catch {
             // skip malformed events
           }
         }
@@ -100,25 +109,9 @@ export default function InboxPage() {
     return () => { readerRef.current?.cancel(); };
   }, []);
 
-  async function saveAllDrafts() {
-    setDraftState("saving");
-    try {
-      const res = await fetch("/api/draft-all", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ emails: emailsRef.current }),
-      });
-      const data = await res.json();
-      setDraftResult(data);
-    } finally {
-      setDraftState("done");
-    }
-  }
-
   const codeBanners = emails.filter((e) => e.verificationCode);
   const replyNeeded = emails.filter((e) => !e.verificationCode && e.needsReply);
   const readOnly = emails.filter((e) => !e.verificationCode && !e.needsReply);
-  const draftableCount = emails.filter((e) => e.needsReply && e.draftReply).length;
 
   return (
     <div className="min-h-screen bg-zinc-950 text-white">
@@ -132,6 +125,12 @@ export default function InboxPage() {
             <span className="text-lg font-bold tracking-tight">Inbox</span>
           </div>
           <div className="flex items-center gap-2">
+            {draftResult && (
+              <span className="flex items-center gap-1.5 text-xs text-zinc-500">
+                <CheckCircle2 size={13} className="text-green-500" />
+                {draftResult.saved} draft{draftResult.saved !== 1 ? "s" : ""} saved
+              </span>
+            )}
             <button
               onClick={load}
               disabled={loading}
@@ -148,7 +147,7 @@ export default function InboxPage() {
           </div>
         </div>
 
-        {/* Loading status — shown while streaming but emails appear below */}
+        {/* Inline loading status — emails appear below as they stream in */}
         {loading && (
           <div className="flex items-center gap-2 text-zinc-500 text-sm mb-6">
             <RefreshCw size={14} className="animate-spin flex-shrink-0" />
@@ -163,82 +162,28 @@ export default function InboxPage() {
         )}
 
         <div className="flex flex-col gap-4">
-          {/* Verification codes — always at the top */}
-          {codeBanners.map((e) => (
-            <CodeBanner key={e.id} email={e} />
-          ))}
+          {codeBanners.map((e) => <CodeBanner key={e.id} email={e} />)}
 
-          {/* Daily summary */}
           {summary && <SummaryCard summary={summary} />}
 
-          {/* Draft permission banner */}
-          {draftState === "asking" && draftableCount > 0 && (
-            <div className="rounded-2xl bg-zinc-800/80 border border-zinc-700 p-4 flex items-center justify-between gap-4">
-              <div>
-                <p className="text-white text-sm font-semibold">
-                  Save {draftableCount} AI draft{draftableCount !== 1 ? "s" : ""} to Gmail?
-                </p>
-                <p className="text-zinc-500 text-xs mt-0.5">
-                  Ready-to-send replies will appear in your Gmail drafts folder.
-                </p>
-              </div>
-              <div className="flex gap-2 flex-shrink-0">
-                <button
-                  onClick={() => setDraftState("idle")}
-                  className="px-3 py-1.5 rounded-xl text-xs font-semibold text-zinc-400 hover:text-white hover:bg-zinc-700 transition-colors"
-                >
-                  Skip
-                </button>
-                <button
-                  onClick={saveAllDrafts}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition-colors"
-                >
-                  <FileText size={12} />
-                  Save all
-                </button>
-              </div>
-            </div>
-          )}
-
-          {draftState === "saving" && (
-            <div className="flex items-center gap-2 text-zinc-500 text-sm px-1">
-              <RefreshCw size={13} className="animate-spin" />
-              Saving drafts to Gmail…
-            </div>
-          )}
-
-          {draftState === "done" && draftResult && (
-            <div className="flex items-center gap-2 text-sm text-zinc-500 px-1">
-              <CheckCircle2 size={14} className="text-green-500" />
-              {draftResult.saved} draft{draftResult.saved !== 1 ? "s" : ""} saved to Gmail
-              {draftResult.failed > 0 && ` · ${draftResult.failed} failed`}
-            </div>
-          )}
-
-          {/* Needs reply */}
           {replyNeeded.length > 0 && (
             <div>
               <h2 className="text-xs font-semibold uppercase tracking-widest text-zinc-500 mb-3 px-1">
                 Needs reply ({replyNeeded.length})
               </h2>
               <div className="flex flex-col gap-2">
-                {replyNeeded.map((e) => (
-                  <EmailCard key={e.id} email={e} />
-                ))}
+                {replyNeeded.map((e) => <EmailCard key={e.id} email={e} />)}
               </div>
             </div>
           )}
 
-          {/* Read-only */}
           {readOnly.length > 0 && (
             <div>
               <h2 className="text-xs font-semibold uppercase tracking-widest text-zinc-500 mb-3 px-1 mt-2">
                 No action needed ({readOnly.length})
               </h2>
               <div className="flex flex-col gap-2">
-                {readOnly.map((e) => (
-                  <EmailCard key={e.id} email={e} />
-                ))}
+                {readOnly.map((e) => <EmailCard key={e.id} email={e} />)}
               </div>
             </div>
           )}
